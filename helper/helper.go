@@ -5,11 +5,12 @@ import (
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
 	"github.com/pkg/errors"
 	goerrors "errors"
-        pgpErrors "github.com/ProtonMail/go-crypto/openpgp/errors"
+	pgpErrors "github.com/ProtonMail/go-crypto/openpgp/errors"
+	"github.com/ProtonMail/go-crypto/openpgp/ecdh"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"io"
-        "bytes"
+	"bytes"
 )
 
 func PassGetEncryptedMPI1(pgpMessage *crypto.PGPMessage) (encryptedMPI1 []byte, err error) {
@@ -112,6 +113,107 @@ Loop2:
 		Filename: md.LiteralData.FileName,
 		Time:     md.LiteralData.Time,
 	}, nil
+}
+
+// PassDecryptECDHWithSharedSecret decrypts a PGP message that was encrypted to
+// an ECDH key, given the raw ECDH shared secret returned by a hardware token
+// (e.g. YubiKey) that performed the Decaps step externally.
+//
+// pgpMessage is the encrypted PGP message.
+// publicArmoredKey is the recipient's armored public key, used to look up the
+// ECDH subkey parameters (curve OID, fingerprint, KDF hash/cipher).
+// sharedSecret is the raw ECDH shared secret bytes from the hardware token.
+//
+// Returns the decrypted plaintext bytes.
+func PassDecryptECDHWithSharedSecret(pgpMessage *crypto.PGPMessage, publicArmoredKey string, sharedSecret []byte) ([]byte, error) {
+	// 1. Parse the public key and find the ECDH encryption subkey.
+	pubKey, err := crypto.NewKeyFromArmored(publicArmoredKey)
+	if err != nil {
+		return nil, errors.Wrap(err, "gopenpgp: failed to parse public key")
+	}
+	entity := pubKey.GetEntity()
+
+	var ecdhPub *ecdh.PublicKey
+	var oid []byte
+	var fingerprint []byte
+
+	// Check primary key first, then subkeys.
+	checkPK := func(pk *packet.PublicKey) bool {
+		if pk.PubKeyAlgo != packet.PubKeyAlgoECDH {
+			return false
+		}
+		ep, ok := pk.PublicKey.(*ecdh.PublicKey)
+		if !ok {
+			return false
+		}
+		o := pk.GetECDHOid()
+		if o == nil {
+			return false
+		}
+		ecdhPub = ep
+		oid = o
+		fingerprint = pk.Fingerprint
+		return true
+	}
+
+	found := checkPK(entity.PrimaryKey)
+	if !found {
+		for _, sub := range entity.Subkeys {
+			if checkPK(sub.PublicKey) {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		return nil, errors.New("gopenpgp: no ECDH subkey found in public key")
+	}
+
+	// 2. Extract MPI2 (AES-wrapped session key) from the PKESK packet.
+	wrappedKey, err := PassGetEncryptedMPI2(pgpMessage)
+	if err != nil {
+		return nil, errors.Wrap(err, "gopenpgp: failed to extract wrapped session key")
+	}
+	if len(wrappedKey) == 0 {
+		return nil, errors.New("gopenpgp: no ECDH encrypted session key found in message")
+	}
+
+	// 3. Complete the ECDH decryption: KDF + AES key unwrap.
+	// Result is: symm_alg_ID || session_key || 2-byte-checksum
+	sessionKeyBytes, err := ecdh.DecryptWithSharedSecret(ecdhPub, sharedSecret, wrappedKey, oid, fingerprint)
+	if err != nil {
+		return nil, errors.Wrap(err, "gopenpgp: ECDH key unwrap failed")
+	}
+	if len(sessionKeyBytes) < 4 {
+		return nil, errors.New("gopenpgp: ECDH unwrapped session key too short")
+	}
+
+	// 4. Build the session key: byte 0 is the cipher algo ID, last 2 bytes are checksum.
+	algoID := sessionKeyBytes[0]
+	keyBytes := sessionKeyBytes[1 : len(sessionKeyBytes)-2]
+
+	algoName, ok := symKeyAlgoNames[algoID]
+	if !ok {
+		return nil, errors.Errorf("gopenpgp: unknown symmetric algorithm in ECDH session key: %d", algoID)
+	}
+
+	sk := crypto.NewSessionKeyFromToken(keyBytes, algoName)
+
+	// 5. Decrypt the message body with the session key.
+	plainMessage, err := PassDecryptWithSessionKey(pgpMessage, sk)
+	if err != nil {
+		return nil, errors.Wrap(err, "gopenpgp: failed to decrypt message with ECDH session key")
+	}
+	return plainMessage.GetBinary(), nil
+}
+
+// symKeyAlgoNames maps OpenPGP symmetric cipher IDs to gopenpgp algorithm name strings.
+var symKeyAlgoNames = map[byte]string{
+	2: "3des",
+	3: "cast5",
+	7: "aes128",
+	8: "aes192",
+	9: "aes256",
 }
 
 // EncryptMessageWithPassword encrypts a string with a passphrase using AES256.

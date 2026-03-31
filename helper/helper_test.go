@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"testing"
 
+	ecdhPackage "github.com/ProtonMail/go-crypto/openpgp/ecdh"
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
 	"github.com/stretchr/testify/assert"
 )
@@ -350,5 +351,86 @@ func TestEncryptSignBinaryDetached(t *testing.T) {
 
 	if err == nil {
 		t.Fatal("Expected an error while decrypting and verifying with a wrong signature")
+	}
+}
+
+func TestPassDecryptECDHWithSharedSecret(t *testing.T) {
+	const plaintext = "hello from yubikey"
+
+	// Generate a Curve25519 ECDH key pair.
+	privKey, err := crypto.GenerateKey("Test User", "test@example.com", "x25519", 0)
+	if err != nil {
+		// x25519 may not be supported in all build configs; fall back to RSA is not useful,
+		// so try the legacy curve25519 ECDH type instead.
+		privKey, err = crypto.GenerateKey("Test User", "test@example.com", "curve25519", 0)
+		if err != nil {
+			t.Fatalf("failed to generate ECDH key: %v", err)
+		}
+	}
+
+	pubKey, err := privKey.ToPublic()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubArmored, err := pubKey.Armor()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Encrypt a test message to the public key.
+	pubKeyRing, err := crypto.NewKeyRing(pubKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgpMessage, err := pubKeyRing.Encrypt(crypto.NewPlainMessageFromString(plaintext), nil)
+	if err != nil {
+		t.Fatalf("encryption failed: %v", err)
+	}
+
+	// Verify normal software decryption works first.
+	privKeyRing, err := crypto.NewKeyRing(privKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted, err := privKeyRing.Decrypt(pgpMessage, nil, 0)
+	if err != nil {
+		t.Fatalf("normal decryption failed: %v", err)
+	}
+	if decrypted.GetString() != plaintext {
+		t.Fatalf("normal decryption got %q, want %q", decrypted.GetString(), plaintext)
+	}
+
+	// Simulate YubiKey: extract the ECDH subkey private key, compute shared secret from MPI1.
+	entity := privKey.GetEntity()
+	var sharedSecret []byte
+	for _, sub := range entity.Subkeys {
+		if sub.PrivateKey == nil {
+			continue
+		}
+		ecdhPriv, ok := sub.PrivateKey.PrivateKey.(*ecdhPackage.PrivateKey)
+		if !ok {
+			continue
+		}
+		mpi1, err := PassGetEncryptedMPI1(pgpMessage)
+		if err != nil || len(mpi1) == 0 {
+			continue
+		}
+		sharedSecret, err = ecdhPriv.ComputeSharedSecret(mpi1)
+		if err != nil {
+			t.Fatalf("ComputeSharedSecret failed: %v", err)
+		}
+		break
+	}
+	if sharedSecret == nil {
+		t.Fatal("could not find ECDH subkey or compute shared secret")
+	}
+
+	// Now test our helper: complete decryption using only the shared secret.
+	result, err := PassDecryptECDHWithSharedSecret(pgpMessage, pubArmored, sharedSecret)
+	if err != nil {
+		t.Fatalf("PassDecryptECDHWithSharedSecret failed: %v", err)
+	}
+	if string(result) != plaintext {
+		t.Fatalf("got %q, want %q", string(result), plaintext)
 	}
 }
